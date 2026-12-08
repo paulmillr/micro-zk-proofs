@@ -3,7 +3,7 @@ import { describe, it } from '@paulmillr/jsbt/test.js';
 import { deepStrictEqual, throws } from 'node:assert';
 import * as mimcsponge from '../mimcsponge.js';
 
-describe('MiMC Sponge', async () => {
+describe('MiMC Sponge', () => {
   it('iv', () => {
     deepStrictEqual(
       mimcsponge.getIV().toString(),
