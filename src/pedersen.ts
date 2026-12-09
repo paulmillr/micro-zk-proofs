@@ -10,7 +10,7 @@ import { type EdwardsPoint as ExtPointType } from '@noble/curves/abstract/edward
 import { asciiToBytes } from '@noble/curves/utils.js';
 import { babyjubjub } from '@noble/curves/misc.js';
 import { blake256 } from '@noble/hashes/blake1.js';
-import { abytes, type TArg, type TRet } from '@noble/hashes/utils.js';
+import { abytes } from '@noble/hashes/utils.js';
 
 const Fp = babyjubjub.Point.Fp;
 const _0n = /* @__PURE__ */ BigInt(0);
@@ -19,7 +19,7 @@ const MAX_CACHED_POINTS = 256;
 
 type EdwardsPoint = typeof babyjubjub.Point.BASE;
 type PointCodec = {
-  encode: (p: any) => Uint8Array;
+  encode: (p: any) => Uint8Array<ArrayBuffer>;
   decode: (bytes: Uint8Array) => ExtPointType;
 };
 
@@ -36,21 +36,21 @@ type PointCodec = {
  * Point.decode(encoded);
  * ```
  */
-export const Point: TRet<PointCodec> = Object.freeze({
-  encode: (p: any): TRet<Uint8Array> => {
+export const Point: PointCodec = Object.freeze({
+  encode: (p: any): Uint8Array<ArrayBuffer> => {
     if (!p || typeof p.toAffine !== 'function')
       throw new TypeError('"p" expected point with toAffine(), got type=' + typeof p);
     const { x, y } = p.toAffine();
     const bytes = Fp.toBytes(y);
     // Check highest bit instead of lowest in other twisted edwards
     if (x > Fp.ORDER >> _1n) bytes[31] |= 0x80;
-    return bytes as TRet<Uint8Array>;
+    return bytes;
   },
   // NOTE: decode doesn't check oddity of x before negate, which means this heavily depends on
   // formula and sqrt implementation. Other implementations may return different root first.
   // However it uses exactly same tonneli shanks as @noble/curves, but selects lower root
   // This is very fragile, but probably since used for hashes only
-  decode: (bytes: TArg<Uint8Array>): TRet<ExtPointType> => {
+  decode: (bytes: Uint8Array): ExtPointType => {
     bytes = abytes(bytes, undefined, 'bytes');
     const sign = !!(bytes[31] & 0x80);
     // Clone before clearing the sign bit; callers may pass Buffer, whose slice aliases memory.
@@ -67,9 +67,9 @@ export const Point: TRet<PointCodec> = Object.freeze({
     // This forces lowest root (instead of isOdd in twisted edwards)
     if (x > Fp.ORDER >> _1n) x = Fp.neg(x);
     if (sign) x = Fp.neg(x);
-    return babyjubjub.Point.fromAffine({ x, y }) as TRet<ExtPointType>;
+    return babyjubjub.Point.fromAffine({ x, y });
   },
-}) as unknown as TRet<PointCodec>;
+});
 
 // Cache common generators while keeping attacker-selected message lengths out of persistent state.
 const POINT_CACHE: EdwardsPoint[] = [];
@@ -99,7 +99,7 @@ export const __TESTS: Readonly<{ maxCachedPoints: number; pointCacheSize: () => 
     pointCacheSize: (): number => POINT_CACHE.length,
   });
 
-function getScalars(msg: TArg<Uint8Array>) {
+function getScalars(msg: Uint8Array) {
   // noble-curves now exposes BabyJubJub's subgroup base and subgroup order directly.
   const SUBORDER = babyjubjub.Point.Fn.ORDER;
   const res: bigint[] = [];
@@ -141,11 +141,11 @@ function getScalars(msg: TArg<Uint8Array>) {
  * const digest = pedersenHash(new Uint8Array([1, 2, 3]));
  * ```
  */
-export function pedersenHash(msg: TArg<Uint8Array>): TRet<Uint8Array> {
+export function pedersenHash(msg: Uint8Array): Uint8Array<ArrayBuffer> {
   msg = abytes(msg, undefined, 'msg');
   const p = getScalars(msg).reduce(
     (acc, i, j) => acc.add(basePoint(j).multiply(i)),
     babyjubjub.Point.ZERO
   );
-  return Point.encode(p) as TRet<Uint8Array>;
+  return Point.encode(p);
 }

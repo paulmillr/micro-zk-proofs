@@ -11,7 +11,7 @@ import type { BlsCurvePair as BLSCurvePair } from '@noble/curves/abstract/bls.js
 import { invert, pow, type IField } from '@noble/curves/abstract/modular.js';
 import { bn254 as nobleBn254 } from '@noble/curves/bn254.js';
 import { bitMask } from '@noble/curves/utils.js';
-import { abytes, type TArg, type TRet } from '@noble/hashes/utils.js';
+import { abytes } from '@noble/hashes/utils.js';
 import * as P from 'micro-packed';
 import { resolveArtifactLimits, type ArtifactLimits } from './artifact-limits.js';
 import {
@@ -708,7 +708,7 @@ type CodersOutput = {
 export const getCoders = (
   curve: BLSCurvePair,
   artifactLimits: ArtifactLimits = {}
-): TRet<CodersOutput> => {
+): CodersOutput => {
   if (!isPlainObject(curve))
     throw new TypeError('"curve" expected curve object, got type=' + typeof curve);
   if (!isPlainObject(curve.fields))
@@ -873,7 +873,7 @@ export const getCoders = (
     if (value > limit) throw new Error(`${name} exceeds configured limit ${limit}: ${value}`);
   };
 
-  const getCircuitInfo = (bytes: TArg<Uint8Array>): CircuitInfo => {
+  const getCircuitInfo = (bytes: Uint8Array): CircuitInfo => {
     bytes = abytes(bytes, undefined, 'bytes');
     checkArtifactSize(bytes, 'R1CS');
     const data = R1CS.decode(bytes);
@@ -926,7 +926,7 @@ export const getCoders = (
       constraints,
     };
   };
-  function parseZKey(zkey: TArg<Uint8Array>) {
+  function parseZKey(zkey: Uint8Array) {
     zkey = abytes(zkey, undefined, 'zkey');
     checkArtifactSize(zkey, 'ZKey');
     const { Fr, Fp } = curve.fields;
@@ -1063,5 +1063,5 @@ export const getCoders = (
     return { json, pkey, vkey };
   }
 
-  return { R1CS, binWitness, WTNS, getCircuitInfo, ZKeyRaw, parseZKey } as TRet<CodersOutput>;
+  return { R1CS, binWitness, WTNS, getCircuitInfo, ZKeyRaw, parseZKey };
 };

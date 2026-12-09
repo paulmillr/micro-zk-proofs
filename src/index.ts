@@ -7,7 +7,6 @@ import type { WeierstrassPoint, WeierstrassPointCons } from '@noble/curves/abstr
 import { bn254 as nobleBn254 } from '@noble/curves/bn254.js';
 import { bytesToNumberBE } from '@noble/curves/utils.js';
 import { randomBytes } from '@noble/hashes/utils.js';
-import type { TArg, TRet } from '@noble/hashes/utils.js';
 import { resolveArtifactLimits, type ArtifactLimits } from './artifact-limits.js';
 import type { MSMInput } from './msm-worker.ts';
 import { modifyArgs } from './msm.ts';
@@ -344,7 +343,7 @@ export interface SnarkConstructorOutput {
      */
     setup(
       circuit: CircuitInfo,
-      rnd?: TArg<RandFn>
+      rnd?: RandFn
     ): {
       pkey: ProvingKey;
       vkey: VerificationKey;
@@ -358,7 +357,7 @@ export interface SnarkConstructorOutput {
      * @returns Proof and public signals.
      * @warning The proving key controls which witness entries are returned as public signals.
      */
-    createProof(pkey: ProvingKey, witness: Witness, rnd?: TArg<RandFn>): Promise<ProofWithSignals>;
+    createProof(pkey: ProvingKey, witness: Witness, rnd?: RandFn): Promise<ProofWithSignals>;
     /**
      * Verifies a Groth16 proof.
      * @param vkey - Verification key.
@@ -392,10 +391,7 @@ export interface SnarkConstructorOutput {
  * snark.groth.verifyProof(setup.vkey, proof);
  * ```
  */
-export function buildSnark(
-  curve: BLSCurvePair,
-  opts: GrothOpts = {}
-): TRet<SnarkConstructorOutput> {
+export function buildSnark(curve: BLSCurvePair, opts: GrothOpts = {}): SnarkConstructorOutput {
   const limits = resolveArtifactLimits(opts.limits);
   // Utils
   const G1 = curve.G1.Point;
@@ -458,7 +454,7 @@ export function buildSnark(
     ? (p: G2Point[], s: bigint[]) => pippenger(curve.G2.Point, p, s)
     : modifyArgs(Fr, G2, opts.G2msm, { hardenSideChannel: opts.hardenSideChannel });
 
-  const Frandom = (rnd: TArg<RandFn> = randomBytes) => {
+  const Frandom = (rnd: RandFn = randomBytes) => {
     // Reduce random bytes once so unsafePreserveToxic exposes the same field elements setup uses.
     return Fr.create(bytesToNumberBE(rnd(Fr.BYTES)));
   };
@@ -677,7 +673,7 @@ export function buildSnark(
   return Object.freeze({
     utils: utils,
     groth: Object.freeze({
-      setup(circuit: CircuitInfo, rnd: TArg<RandFn> = randomBytes) {
+      setup(circuit: CircuitInfo, rnd: RandFn = randomBytes) {
         // Sizes
         const { domainBits, domainSize, nPublic } = validateCircuit(circuit);
         const nConstraints = circuit.constraints.length;
@@ -816,7 +812,7 @@ export function buildSnark(
       async createProof(
         pkey: ProvingKey,
         witness: Witness,
-        rnd: TArg<RandFn> = randomBytes
+        rnd: RandFn = randomBytes
       ): Promise<ProofWithSignals> {
         validateProvingInput(pkey, witness);
         witness = witness.map((i) => Fr.create(i));
@@ -915,7 +911,7 @@ export function buildSnark(
         }
       },
     }),
-  }) as TRet<SnarkConstructorOutput>;
+  });
 }
 
 /**
@@ -935,6 +931,6 @@ export function buildSnark(
  * bn254.groth.verifyProof(setup.vkey, proof);
  * ```
  */
-export const bn254: TRet<SnarkConstructorOutput> = /* @__PURE__ */ buildSnark(nobleBn254, {});
+export const bn254: SnarkConstructorOutput = /* @__PURE__ */ buildSnark(nobleBn254, {});
 // NOTE: this is unsafe and may not work (untested for now)
 //export const bls12_381 = buildSnark(nobleBls12, {});
