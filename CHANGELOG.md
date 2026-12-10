@@ -1,7 +1,11 @@
 # Changelog for micro-zk-proofs
 
-## Unreleased (2026-08-27)
+## 0.4.0 (unreleased)
 
+- Massively simplify types. **Requires typescript 5.7+.** All input and return types
+  have dropped temporary TArg / TRet wrappers, which ensured work on older typescript 5.6.
+- Upgrade noble-ciphers, noble-curves and noble-hashes to 2.5.0
+- Upgrade micro-packed to 0.12.0
 - Made legacy circom-js circuits (which execute JavaScript via `eval`) require an explicit `unsafeAllowJsEvalCircuit` option in `generateWitness()`
 - Added default resource limits to R1CS / ZKey parsing, setup, and proving: 64 MiB artifacts, 65,536 variables / constraints, 131,072-element domain; trusted larger circuits can override via `getCoders()` and the `limits` option of `buildSnark()`
 - Added witness input validation: sparse arrays are rejected, and traversal depth / node counts are bounded with a configurable `inputLimits` option
