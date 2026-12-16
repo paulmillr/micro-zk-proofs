@@ -4,12 +4,17 @@ import { keccakprg } from '@noble/hashes/sha3-addons.js';
 import { utf8ToBytes } from '@noble/hashes/utils.js';
 import { describe, it } from '@paulmillr/jsbt/test.js';
 import { deepStrictEqual, rejects, throws } from 'node:assert';
+import { readFileSync } from 'node:fs';
+import { dirname, join as joinPath } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import * as zkp from '../index.js';
 import { stringBigints } from '../index.js';
-import { generateWitness } from '../witness.js';
+import { generateWitness, getCoders } from '../witness.js';
 import setupRandomTest from './vectors/setup_random.json' with { type: 'json' };
 import setupStaticTest from './vectors/setup_static.json' with { type: 'json' };
 import circuitSum from './vectors/sum-circuit.json' with { type: 'json' };
+
+const _dirname = dirname(fileURLToPath(import.meta.url));
 
 const prg = (seed) => {
   const p = keccakprg();
@@ -267,6 +272,129 @@ describe('noble', () => {
           () => groth16.createProof({ ...setup.pkey, polsA }, witness, randomBytes),
           /proving-key constraint index out of range/
         );
+      });
+      it('prepareProvingKey and prepareVerificationKey match raw keys and isolate instances', async () => {
+        const randomBytes = prg('prepared-setup');
+        const setup = groth16.setup(circuitSum, randomBytes);
+        const witness = generateWitness(circuitSum, { unsafeAllowJsEvalCircuit: true })({
+          a: '33',
+          b: '34',
+        });
+
+        const pkeyCopy = structuredClone(setup.pkey);
+        const vkeyCopy = structuredClone(setup.vkey);
+        const preparedPkey = groth16.prepareProvingKey(pkeyCopy);
+        const preparedVkey = groth16.prepareVerificationKey(vkeyCopy);
+
+        // Mutating caller objects after preparation must not affect prepared keys.
+        pkeyCopy.A[0] = [0n, 1n, 0n];
+        pkeyCopy.polsA[0] = {};
+        vkeyCopy.IC[0] = [0n, 1n, 0n];
+        vkeyCopy.vk_gamma_2 = [
+          [0n, 0n],
+          [1n, 0n],
+          [0n, 0n],
+        ];
+
+        const rawProof = await groth16.createProof(setup.pkey, witness, prg('prepared-proof'));
+        const prepProof = await groth16.createProof(preparedPkey, witness, prg('prepared-proof'));
+        deepStrictEqual(prepProof, rawProof);
+        deepStrictEqual(groth16.verifyProof(setup.vkey, prepProof), true);
+        deepStrictEqual(groth16.verifyProof(preparedVkey, rawProof), true);
+        deepStrictEqual(groth16.verifyProof(preparedVkey, prepProof), true);
+
+        // Tampered, malformed, and ZERO proofs must be rejected by prepared vkey too.
+        const badSignal = structuredClone(prepProof);
+        badSignal.publicSignals[0] += 1n;
+        deepStrictEqual(groth16.verifyProof(preparedVkey, badSignal), false);
+
+        const zeroA = structuredClone(prepProof);
+        zeroA.proof.pi_a = [0n, 1n, 0n];
+        deepStrictEqual(groth16.verifyProof(setup.vkey, zeroA), false);
+        deepStrictEqual(groth16.verifyProof(preparedVkey, zeroA), false);
+
+        const zeroB = structuredClone(prepProof);
+        zeroB.proof.pi_b = [
+          [0n, 0n],
+          [1n, 0n],
+          [0n, 0n],
+        ];
+        deepStrictEqual(groth16.verifyProof(setup.vkey, zeroB), false);
+        deepStrictEqual(groth16.verifyProof(preparedVkey, zeroB), false);
+
+        const zeroC = structuredClone(prepProof);
+        zeroC.proof.pi_c = [0n, 1n, 0n];
+        deepStrictEqual(groth16.verifyProof(setup.vkey, zeroC), false);
+        deepStrictEqual(groth16.verifyProof(preparedVkey, zeroC), false);
+
+        const nonCanonZ0 = structuredClone(prepProof);
+        nonCanonZ0.proof.pi_a = [1n, 1n, 0n];
+        deepStrictEqual(groth16.verifyProof(setup.vkey, nonCanonZ0), false);
+        deepStrictEqual(groth16.verifyProof(preparedVkey, nonCanonZ0), false);
+
+        const nonCanonZ2 = structuredClone(prepProof);
+        nonCanonZ2.proof.pi_a = nonCanonZ2.proof.pi_a.map((v) => (v * 2n) % bn254.fields.Fp.ORDER);
+        deepStrictEqual(groth16.verifyProof(preparedVkey, nonCanonZ2), false);
+
+        // Wrong witness length still rejected on prepared pkey.
+        await rejects(
+          () => groth16.createProof(preparedPkey, witness.slice(1), prg('prepared-proof')),
+          /witness\.length === 101/
+        );
+
+        // Cross-instance prepared keys fail closed.
+        const otherGroth = zkp.buildSnark(bn254).groth;
+        await rejects(
+          () => otherGroth.createProof(preparedPkey, witness, prg('prepared-proof')),
+          /different snark instance/
+        );
+        deepStrictEqual(otherGroth.verifyProof(preparedVkey, prepProof), false);
+        deepStrictEqual(
+          groth16.verifyProof({ protocol: 'groth', nPublic: setup.vkey.nPublic }, prepProof),
+          false
+        );
+
+        // Invalid keys rejected at prepare time.
+        throws(() => groth16.prepareProvingKey(null), TypeError);
+        throws(() => groth16.prepareProvingKey({ ...setup.pkey, domainSize: 127 }), /power of two/);
+        throws(() => groth16.prepareVerificationKey(null), TypeError);
+        throws(
+          () => groth16.prepareVerificationKey({ ...setup.vkey, IC: setup.vkey.IC.slice(1) }),
+          /invalid verification key/
+        );
+        throws(
+          () =>
+            groth16.prepareVerificationKey({
+              ...setup.vkey,
+              vk_alfa_1: [0n, 1n, 0n],
+            }),
+          /ZERO point/
+        );
+
+        // Compact zkey (ccoefs) prepared keys match raw keys identically.
+        const { parseZKey, WTNS } = getCoders(bn254);
+        const zkey = parseZKey(
+          Uint8Array.from(readFileSync(joinPath(_dirname, './vectors/keys/zkey_final.zkey')))
+        );
+        const wtns = WTNS.decode(
+          Uint8Array.from(readFileSync(joinPath(_dirname, './vectors/keys/witness.wtns')))
+        ).sections.find((i) => i.TAG === 'witness').data;
+        const prepZPkey = groth16.prepareProvingKey(zkey.pkey);
+        const prepZVkey = groth16.prepareVerificationKey(zkey.vkey);
+        const rawZProof = await groth16.createProof(zkey.pkey, wtns, prg('zkey-prep'));
+        const prepZProof = await groth16.createProof(prepZPkey, wtns, prg('zkey-prep'));
+        deepStrictEqual(prepZProof, rawZProof);
+        deepStrictEqual(groth16.verifyProof(prepZVkey, prepZProof), true);
+
+        // Hardened mode works with prepared proving keys too.
+        const hardenedGroth = zkp.buildSnark(bn254, { hardenSideChannel: true }).groth;
+        const hardenedPrep = hardenedGroth.prepareProvingKey(setup.pkey);
+        const hardenedProof = await hardenedGroth.createProof(
+          hardenedPrep,
+          witness,
+          prg('prepared-proof')
+        );
+        deepStrictEqual(hardenedProof, rawProof);
       });
       it('unsupported root capacity', () => {
         throws(() => zkp.buildSnark(bls12_381), /expected roots powerOfTwo <= 30/);

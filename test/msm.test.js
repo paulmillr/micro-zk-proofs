@@ -1,8 +1,9 @@
+import { pippenger } from '@noble/curves/abstract/curve.js';
 import { bn254 } from '@noble/curves/bn254.js';
 import { keccakprg } from '@noble/hashes/sha3-addons.js';
 import { utf8ToBytes } from '@noble/hashes/utils.js';
 import { describe, it } from '@paulmillr/jsbt/test.js';
-import { deepStrictEqual, rejects } from 'node:assert';
+import { deepStrictEqual, rejects, throws } from 'node:assert';
 import * as zkp from '../index.js';
 import * as msm from '../msm.js';
 import { generateWitness } from '../witness.js';
@@ -105,8 +106,83 @@ describe('MSM', () => {
     deepStrictEqual(groth16.verifyProof(setup.vkey, proof), true);
     // console.log(`Proof verification, with workers: ${Date.now() - start}ms`);
     deepStrictEqual(proof, proof2);
+
+    const prepWorkerPkey = groth16msm.prepareProvingKey(setup.pkey);
+    const prepWorkerVkey = groth16msm.prepareVerificationKey(setup.vkey);
+    const proof3 = await groth16msm.createProof(prepWorkerPkey, witness, prg('groth16-proof'));
+    deepStrictEqual(proof3, proof);
+    deepStrictEqual(groth16msm.verifyProof(prepWorkerVkey, proof3), true);
     // console.log();
     terminate();
+  });
+
+  it('msmFast matches pippenger across edge cases and large batches', () => {
+    const G1 = bn254.G1.Point;
+    const G2 = bn254.G2.Point;
+    const Fr = bn254.fields.Fr;
+    const rnd = prg('msmFast-test');
+    const randScalar = () => {
+      let s = 0n;
+      for (const b of rnd(32)) s = (s << 8n) | BigInt(b);
+      return s % Fr.ORDER;
+    };
+
+    // Empty, zero points, zero scalars, 1n and -1n fast paths
+    deepStrictEqual(msm.msmFast(G1, [], []).is0(), true);
+    deepStrictEqual(msm.msmFast(G1, [G1.BASE, G1.ZERO], [0n, 5n]).is0(), true);
+    deepStrictEqual(msm.msmFast(G1, [G1.BASE, G1.BASE], [1n, Fr.ORDER - 1n]).is0(), true);
+    deepStrictEqual(
+      msm.msmFast(G1, [G1.BASE, G1.BASE.double()], [1n, Fr.ORDER - 1n]).equals(G1.BASE.negate()),
+      true
+    );
+
+    // Large batch (> 64 points) with boundary + random 254-bit scalars on G1
+    const boundary = [
+      0n,
+      1n,
+      2n,
+      3n,
+      31n,
+      32n,
+      33n,
+      63n,
+      64n,
+      65n,
+      (1n << 6n) - 1n,
+      (1n << 12n) - 1n,
+      1n << 253n,
+      Fr.ORDER - 1n,
+      Fr.ORDER - 2n,
+    ];
+    const pts1 = [];
+    const scs1 = [];
+    let cur1 = G1.BASE;
+    for (let i = 0; i < 140; i++) {
+      pts1.push(i % 19 === 0 ? G1.ZERO : cur1);
+      cur1 = cur1.add(G1.BASE);
+      scs1.push(i < boundary.length ? boundary[i] : randScalar());
+    }
+    deepStrictEqual(msm.msmFast(G1, pts1, scs1).equals(pippenger(G1, pts1, scs1)), true);
+
+    // Large batch (> 64 points) with small scalars (maxBits < 12)
+    const smallScs = pts1.map((_, i) => BigInt((i * 37) % 1024));
+    deepStrictEqual(msm.msmFast(G1, pts1, smallScs).equals(pippenger(G1, pts1, smallScs)), true);
+
+    // G2 batch (> 64 points)
+    const pts2 = [];
+    const scs2 = [];
+    let cur2 = G2.BASE;
+    for (let i = 0; i < 72; i++) {
+      pts2.push(i % 13 === 0 ? G2.ZERO : cur2);
+      cur2 = cur2.add(G2.BASE);
+      scs2.push(i < boundary.length ? boundary[i] : randScalar());
+    }
+    deepStrictEqual(msm.msmFast(G2, pts2, scs2).equals(pippenger(G2, pts2, scs2)), true);
+
+    // Validation errors
+    throws(() => msm.msmFast(G1, [G1.BASE], [1n, 2n]), /equal length/);
+    throws(() => msm.msmFast(G1, [G1.BASE], [Fr.ORDER]), /invalid scalar/);
+    throws(() => msm.msmFast(G1, [null], [0n]), /invalid point/);
   });
 });
 

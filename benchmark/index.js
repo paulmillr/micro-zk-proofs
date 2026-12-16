@@ -21,9 +21,12 @@ const point = Point.encode(babyjubjub.Point.BASE.multiply(123n));
 const witnessForSum = generateWitness(circuitSum, { unsafeAllowJsEvalCircuit: true });
 const groth16 = zkp.buildSnark(bn254).groth;
 const setup = groth16.setup(circuitSum, prg('groth16-setup'));
+const preparedPkey = groth16.prepareProvingKey(setup.pkey);
+const preparedVkey = groth16.prepareVerificationKey(setup.vkey);
 const witness = witnessForSum({ a: '33', b: '34' });
 const proof = await groth16.createProof(setup.pkey, witness, prg('groth16-proof'));
 deepStrictEqual(groth16.verifyProof(setup.vkey, proof), true);
+deepStrictEqual(groth16.verifyProof(preparedVkey, proof), true);
 
 console.log('# Primitives');
 await bench('mimcsponge.multiHash x8', () =>
@@ -37,4 +40,10 @@ await bench('setup sum', () => groth16.setup(circuitSum, prg('groth16-setup-benc
 await bench('createProof sum', () =>
   groth16.createProof(setup.pkey, witness, prg('groth16-proof-bench'))
 );
+await bench('createProof sum (prepared)', () =>
+  groth16.createProof(preparedPkey, witness, prg('groth16-proof-bench'))
+);
 await bench('verifyProof sum', () => deepStrictEqual(groth16.verifyProof(setup.vkey, proof), true));
+await bench('verifyProof sum (prepared)', () =>
+  deepStrictEqual(groth16.verifyProof(preparedVkey, proof), true)
+);

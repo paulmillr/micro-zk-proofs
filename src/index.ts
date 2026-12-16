@@ -1,15 +1,21 @@
 /*! micro-zk-proofs - MIT License (c) 2025 Paul Miller (paulmillr.com) */
 import type { BlsCurvePair as BLSCurvePair } from '@noble/curves/abstract/bls.js';
-import { pippenger } from '@noble/curves/abstract/curve.js';
-import { FFT, poly as polyCurves, rootsOfUnity } from '@noble/curves/abstract/fft.js';
-import type { Fp2 } from '@noble/curves/abstract/tower.js';
+import { interleavedMSMUnsafe, mulAddUnsafe, pippenger } from '@noble/curves/abstract/curve.js';
+import {
+  FFT,
+  FFTCore,
+  poly as polyCurves,
+  reverseBits,
+  rootsOfUnity,
+} from '@noble/curves/abstract/fft.js';
+import type { Fp12, Fp2 } from '@noble/curves/abstract/tower.js';
 import type { WeierstrassPoint, WeierstrassPointCons } from '@noble/curves/abstract/weierstrass.js';
 import { bn254 as nobleBn254 } from '@noble/curves/bn254.js';
 import { bytesToNumberBE } from '@noble/curves/utils.js';
 import { randomBytes } from '@noble/hashes/utils.js';
 import { resolveArtifactLimits, type ArtifactLimits } from './artifact-limits.js';
 import type { MSMInput } from './msm-worker.ts';
-import { modifyArgs } from './msm.ts';
+import { modifyArgs, msmFast } from './msm.ts';
 
 export type { TArg, TRet } from '@noble/hashes/utils.js';
 export type { ArtifactLimits } from './artifact-limits.js';
@@ -125,6 +131,9 @@ export const stringBigints: {
   },
 });
 
+const allPreparedProvingKeys = new WeakSet<object>();
+const allPreparedVerificationKeys = new WeakSet<object>();
+
 function pointCoder<T, F>(
   cons: WeierstrassPointCons<T>,
   coder: Coder<T, F>
@@ -132,15 +141,14 @@ function pointCoder<T, F>(
   return Object.freeze({
     encode: (p: WeierstrassPoint<T>): [F, F, F] => {
       const { X: px, Y: py, Z: pz } = cons.fromAffine(p.toAffine());
-      return [px, py, pz].map(coder.encode) as [F, F, F];
+      return [coder.encode(px), coder.encode(py), coder.encode(pz)];
     },
     decode: (p: [F, F, F] | undefined) => {
       // snarkjs-style proving keys use null placeholders for zero C-query entries.
       if (!p) return cons.ZERO; // sometimes can be null?
-      const [x, y, z] = p.map(coder.decode);
       // TODO: validation increases time 3x
       // res.assertValidity();
-      return new cons(x, y, z);
+      return new cons(coder.decode(p[0]), coder.decode(p[1]), coder.decode(p[2]));
     },
   });
 }
@@ -328,6 +336,28 @@ export interface PointsWithCoders {
   G2c: Coder<WeierstrassPoint<Fp2>, G2Point>;
 }
 
+/** Pre-validated and pre-decoded Groth16 proving key for faster repeated proof generation. */
+export interface PreparedProvingKey {
+  /** Protocol name. */
+  readonly protocol: 'groth';
+  /** Total number of circuit variables. */
+  readonly nVars: number;
+  /** Number of public signals, including outputs and inputs. */
+  readonly nPublic: number;
+  /** Log2 of the evaluation domain size. */
+  readonly domainBits: number;
+  /** Evaluation domain size. */
+  readonly domainSize: number;
+}
+
+/** Pre-validated and precomputed Groth16 verification key for faster repeated verification. */
+export interface PreparedVerificationKey {
+  /** Protocol name. */
+  readonly protocol: 'groth';
+  /** Number of public signals expected by the verifier. */
+  readonly nPublic: number;
+}
+
 /** Snark helpers returned by `buildSnark()`. */
 export interface SnarkConstructorOutput {
   /** Curve constructors and point coders used by the proof helpers. */
@@ -350,21 +380,40 @@ export interface SnarkConstructorOutput {
       toxic: ToxicWaste | undefined;
     };
     /**
-     * Creates a Groth16 proof for a witness.
+     * Pre-validates and decodes a proving key once for faster repeated `createProof()` calls.
      * @param pkey - Proving key.
+     * @returns Opaque prepared proving key bound to this snark instance.
+     */
+    prepareProvingKey(pkey: ProvingKey): PreparedProvingKey;
+    /**
+     * Pre-validates and precomputes pairing tables for a verification key once for faster repeated `verifyProof()` calls.
+     * @param vkey - Verification key.
+     * @returns Opaque prepared verification key bound to this snark instance.
+     */
+    prepareVerificationKey(vkey: VerificationKey): PreparedVerificationKey;
+    /**
+     * Creates a Groth16 proof for a witness.
+     * @param pkey - Proving key or prepared proving key.
      * @param witness - Witness vector.
      * @param rnd - Optional randomness source.
      * @returns Proof and public signals.
      * @warning The proving key controls which witness entries are returned as public signals.
      */
-    createProof(pkey: ProvingKey, witness: Witness, rnd?: RandFn): Promise<ProofWithSignals>;
+    createProof(
+      pkey: ProvingKey | PreparedProvingKey,
+      witness: Witness,
+      rnd?: RandFn
+    ): Promise<ProofWithSignals>;
     /**
      * Verifies a Groth16 proof.
-     * @param vkey - Verification key.
+     * @param vkey - Verification key or prepared verification key.
      * @param proofWithSignals - Proof plus public signals.
      * @returns `true` when the proof verifies; malformed or non-canonical inputs return `false`.
      */
-    verifyProof(vkey: VerificationKey, proofWithSignals: ProofWithSignals): boolean;
+    verifyProof(
+      vkey: VerificationKey | PreparedVerificationKey,
+      proofWithSignals: ProofWithSignals
+    ): boolean;
   };
 }
 
@@ -400,59 +449,84 @@ export function buildSnark(curve: BLSCurvePair, opts: GrothOpts = {}): SnarkCons
   type G2Point = typeof G2.BASE;
 
   const { Fr, Fp, Fp2, Fp12 } = curve.fields;
+  const FpOrder = Fp.ORDER;
+  const FrOrder = Fr.ORDER;
+  const isCanonicalFp = (value: unknown): value is bigint =>
+    typeof value === 'bigint' && value >= _0n && value < FpOrder;
+  const isCanonicalFr = (value: unknown): value is bigint =>
+    typeof value === 'bigint' && value >= _0n && value < FrOrder;
   const Fpc: Coder<bigint, bigint> = {
     encode: (from) => from,
-    decode: (to) => Fp.create(to),
+    decode: (to) => (typeof to === 'bigint' && to >= _0n && to < FpOrder ? to : Fp.create(to)),
   };
   const Fp2c: Coder<Fp2, [bigint, bigint]> = {
     encode: (from) => [from.c0, from.c1],
-    decode: (to) => Fp2.create({ c0: Fp.create(to[0]), c1: Fp.create(to[1]) }),
+    decode: (to) =>
+      Fp2.create({
+        c0: typeof to[0] === 'bigint' && to[0] >= _0n && to[0] < FpOrder ? to[0] : Fp.create(to[0]),
+        c1: typeof to[1] === 'bigint' && to[1] >= _0n && to[1] < FpOrder ? to[1] : Fp.create(to[1]),
+      }),
   };
   const G1c = pointCoder(G1, Fpc);
   const G2c = pointCoder(G2, Fp2c);
-  const isCanonicalFp = (value: unknown): value is bigint =>
-    typeof value === 'bigint' && value >= _0n && value < Fp.ORDER;
-  const isCanonicalFr = (value: unknown): value is bigint =>
-    typeof value === 'bigint' && value >= _0n && value < Fr.ORDER;
   const decodeCanonicalG1 = (raw: unknown): G1Point => {
-    if (!Array.isArray(raw) || raw.length !== 3 || !raw.every(isCanonicalFp))
+    if (
+      !Array.isArray(raw) ||
+      raw.length !== 3 ||
+      !isCanonicalFp(raw[0]) ||
+      !isCanonicalFp(raw[1]) ||
+      !isCanonicalFp(raw[2])
+    )
       throw new Error('invalid canonical G1 tuple');
-    const point = new G1(raw[0], raw[1], raw[2]);
-    const encoded = G1c.encode(point);
-    if (!encoded.every((value, index) => value === raw[index]))
+    const [x, y, z] = raw;
+    if (z === _0n) {
+      if (x === _0n && y === _1n) return G1.ZERO;
       throw new Error('non-canonical G1 point');
-    return point;
+    }
+    if (z !== _1n || y === _0n) throw new Error('non-canonical G1 point');
+    return new G1(x, y, z);
   };
   const decodeCanonicalG2 = (raw: unknown): G2Point => {
     if (
       !Array.isArray(raw) ||
       raw.length !== 3 ||
-      !raw.every(
-        (coordinate) =>
-          Array.isArray(coordinate) && coordinate.length === 2 && coordinate.every(isCanonicalFp)
-      )
+      !Array.isArray(raw[0]) ||
+      raw[0].length !== 2 ||
+      !isCanonicalFp(raw[0][0]) ||
+      !isCanonicalFp(raw[0][1]) ||
+      !Array.isArray(raw[1]) ||
+      raw[1].length !== 2 ||
+      !isCanonicalFp(raw[1][0]) ||
+      !isCanonicalFp(raw[1][1]) ||
+      !Array.isArray(raw[2]) ||
+      raw[2].length !== 2 ||
+      !isCanonicalFp(raw[2][0]) ||
+      !isCanonicalFp(raw[2][1])
     )
       throw new Error('invalid canonical G2 tuple');
-    const coordinates = raw as [bigint, bigint][];
-    const point = new G2(
-      Fp2.create({ c0: coordinates[0][0], c1: coordinates[0][1] }),
-      Fp2.create({ c0: coordinates[1][0], c1: coordinates[1][1] }),
-      Fp2.create({ c0: coordinates[2][0], c1: coordinates[2][1] })
-    );
-    const encoded = G2c.encode(point);
-    if (
-      !encoded.every((coordinate, i) => coordinate.every((value, j) => value === coordinates[i][j]))
-    )
+    const [[x0, x1], [y0, y1], [z0, z1]] = raw as [
+      [bigint, bigint],
+      [bigint, bigint],
+      [bigint, bigint],
+    ];
+    if (z0 === _0n && z1 === _0n) {
+      if (x0 === _0n && x1 === _0n && y0 === _1n && y1 === _0n) return G2.ZERO;
       throw new Error('non-canonical G2 point');
-    return point;
+    }
+    if (z0 !== _1n || z1 !== _0n || (y0 === _0n && y1 === _0n))
+      throw new Error('non-canonical G2 point');
+    return new G2(Fp2.create({ c0: x0, c1: x1 }), Fp2.create({ c0: y0, c1: y1 }), Fp2.ONE);
   };
 
+  const hardenSideChannel = opts.hardenSideChannel === true;
+  const hasCustomG1msm = !!opts.G1msm;
+  const hasCustomG2msm = !!opts.G2msm;
   const G1msm = !opts.G1msm
-    ? (p: G1Point[], s: bigint[]) => pippenger(curve.G1.Point, p, s)
-    : modifyArgs(Fr, G1, opts.G1msm, { hardenSideChannel: opts.hardenSideChannel });
+    ? (p: G1Point[], s: bigint[]) => (hardenSideChannel ? pippenger(G1, p, s) : msmFast(G1, p, s))
+    : modifyArgs(Fr, G1, opts.G1msm, { hardenSideChannel });
   const G2msm = !opts.G2msm
-    ? (p: G2Point[], s: bigint[]) => pippenger(curve.G2.Point, p, s)
-    : modifyArgs(Fr, G2, opts.G2msm, { hardenSideChannel: opts.hardenSideChannel });
+    ? (p: G2Point[], s: bigint[]) => (hardenSideChannel ? pippenger(G2, p, s) : msmFast(G2, p, s))
+    : modifyArgs(Fr, G2, opts.G2msm, { hardenSideChannel });
 
   const Frandom = (rnd: RandFn = randomBytes) => {
     // Reduce random bytes once so unsafePreserveToxic exposes the same field elements setup uses.
@@ -488,9 +562,18 @@ export function buildSnark(curve: BLSCurvePair, opts: GrothOpts = {}): SnarkCons
     checkLimit(domainSize, limits.maxDomainSize, 'domainSize');
     return bits;
   };
-  const checkConstraintIndex = (key: string, upperBound: number, label: string) => {
-    if (!/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= upperBound)
+  const checkConstraintIndex = (key: string, upperBound: number, label: string): number => {
+    const len = key.length;
+    if (len === 0 || (len > 1 && key.charCodeAt(0) === 48))
       throw new Error(`${label} index out of range: ${key}`);
+    let n = 0;
+    for (let i = 0; i < len; i++) {
+      const code = key.charCodeAt(i) - 48;
+      if (code < 0 || code > 9) throw new Error(`${label} index out of range: ${key}`);
+      n = n * 10 + code;
+      if (n >= upperBound) throw new Error(`${label} index out of range: ${key}`);
+    }
+    return n;
   };
   const validateCircuit = (circuit: CircuitInfo) => {
     if (circuit === null || typeof circuit !== 'object' || Array.isArray(circuit))
@@ -528,7 +611,7 @@ export function buildSnark(curve: BLSCurvePair, opts: GrothOpts = {}): SnarkCons
         `expected ${name}.length === ${expected}, got ${Array.isArray(value) ? value.length : 'non-array'}`
       );
   };
-  const validateProvingInput = (pkey: ProvingKey, witness: Witness) => {
+  const validateProvingKey = (pkey: ProvingKey) => {
     if (pkey === null || typeof pkey !== 'object' || Array.isArray(pkey))
       throw new TypeError('"pkey" expected object, got type=' + typeof pkey);
     checkCount(pkey.nVars, 'pkey.nVars');
@@ -539,7 +622,6 @@ export function buildSnark(curve: BLSCurvePair, opts: GrothOpts = {}): SnarkCons
     const domainBits = checkedDomainBits(pkey.domainSize);
     if (pkey.domainBits !== domainBits)
       throw new Error(`expected pkey.domainBits === ${domainBits}, got ${pkey.domainBits}`);
-    checkArrayLength(witness, pkey.nVars, 'witness');
     checkArrayLength(pkey.A, pkey.nVars, 'pkey.A');
     checkArrayLength(pkey.B1, pkey.nVars, 'pkey.B1');
     checkArrayLength(pkey.B2, pkey.nVars, 'pkey.B2');
@@ -582,34 +664,126 @@ export function buildSnark(curve: BLSCurvePair, opts: GrothOpts = {}): SnarkCons
         }
       }
     }
+    return { compact, domainBits };
+  };
+  const validateProvingInput = (pkey: ProvingKey, witness: Witness) => {
+    if (pkey === null || typeof pkey !== 'object' || Array.isArray(pkey))
+      throw new TypeError('"pkey" expected object, got type=' + typeof pkey);
+    checkCount(pkey.nVars, 'pkey.nVars');
+    checkCount(pkey.nPublic, 'pkey.nPublic', true);
+    checkLimit(pkey.nVars, limits.maxVariables, 'pkey.nVars');
+    if (pkey.nPublic >= pkey.nVars)
+      throw new Error(`expected pkey.nPublic < pkey.nVars, got ${pkey.nPublic}`);
+    const domainBits = checkedDomainBits(pkey.domainSize);
+    if (pkey.domainBits !== domainBits)
+      throw new Error(`expected pkey.domainBits === ${domainBits}, got ${pkey.domainBits}`);
+    checkArrayLength(witness, pkey.nVars, 'witness');
+    return validateProvingKey(pkey);
   };
   // TODO: cleanup more later
   const poly = {
     reduce(p: bigint[]) {
-      while (p.length > 0 && Fr.is0(p[p.length - 1])) p.pop();
+      while (p.length > 0 && p[p.length - 1] === _0n) p.pop();
       return p;
-    },
-    sub(a: bigint[], b: bigint[]) {
-      const len = Math.max(a.length, b.length);
-      return poly.reduce(polyFr.sub(polyFr.extend(a, len), polyFr.extend(b, len)));
-    },
-    fft(p: bigint[], bits: number): bigint[] {
-      const n = 1 << bits;
-      while (p.length < n) p.push(Fr.ZERO);
-      return fftFr.direct(p);
-    },
-    ifft(p: bigint[]) {
-      if (p.length <= 1) return p;
-      return fftFr.inverse(p);
-    },
-    // Polynomial multiplication via FFT.
-    mul(a: bigint[], b: bigint[]) {
-      if (a.length !== b.length || a.length < 2) throw new Error('wrong polynominal length');
-      return poly.reduce(polyFr.convolve(a, b));
     },
     evaluateLagrangePolynomials(bits: number, t: bigint): bigint[] {
       return polyFr.lagrange.basis(t, 2 ** bits);
     },
+  };
+  type DomainFftCache = {
+    m: number;
+    difInv: (values: bigint[]) => bigint[];
+    ditFwd: (values: bigint[]) => bigint[];
+    shift: bigint;
+    shiftBrp: bigint[];
+    inv2M?: bigint;
+    invShiftHalfBrp?: bigint[];
+    bitrev?: Uint32Array;
+  };
+  const domainFftCache = new Map<number, DomainFftCache>();
+  const getDomainFft = (bits: number): DomainFftCache => {
+    let entry = domainFftCache.get(bits);
+    if (entry) return entry;
+    const m = 1 << bits;
+    const invM = Fr.inv(BigInt(m));
+    const shift =
+      bits === roots.info.powerOfTwo ? Fr.mul(roots.info.G, roots.info.G) : roots.omega(bits + 1);
+    const shiftBrp = new Array<bigint>(m);
+    for (let i = 0, power = invM; i < m; i++, power = Fr.mul(power, shift)) {
+      shiftBrp[reverseBits(i, bits)] = power;
+    }
+    entry = {
+      m,
+      difInv: FFTCore(Fr, { N: m, roots: roots.inverse(bits), dit: false, brp: false }),
+      ditFwd: FFTCore(Fr, { N: m, roots: roots.roots(bits), dit: true, brp: false }),
+      shift,
+      shiftBrp,
+    };
+    domainFftCache.set(bits, entry);
+    return entry;
+  };
+  const ensureLegacyFft = (entry: DomainFftCache, bits: number) => {
+    if (entry.invShiftHalfBrp !== undefined) return;
+    if (bits >= roots.info.powerOfTwo)
+      throw new Error(`rootsOfUnity: wrong bits ${bits + 1} powerOfTwo=${roots.info.powerOfTwo}`);
+    const m = entry.m;
+    const inv2M = Fr.inv(BigInt(m * 2));
+    const invShift = Fr.inv(entry.shift);
+    const invShiftHalfBrp = new Array<bigint>(m);
+    const bitrev = new Uint32Array(m);
+    for (let i = 0, power = inv2M; i < m; i++, power = Fr.mul(power, invShift)) {
+      const br = reverseBits(i, bits);
+      bitrev[br] = i;
+      invShiftHalfBrp[br] = power;
+    }
+    entry.inv2M = inv2M;
+    entry.invShiftHalfBrp = invShiftHalfBrp;
+    entry.bitrev = bitrev;
+  };
+  const reduceFrArray = (arr: bigint[]) => {
+    for (let i = 0; i < arr.length; i++) {
+      const v = arr[i];
+      if (v >= FrOrder || v < _0n) arr[i] = Fr.create(v);
+    }
+    return arr;
+  };
+  const toCosetInplace = (arr: bigint[], fft: DomainFftCache) => {
+    const { m, difInv, ditFwd, shiftBrp } = fft;
+    difInv(arr);
+    for (let j = 0; j < m; j++) arr[j] = Fr.mul(arr[j], shiftBrp[j]);
+    return ditFwd(arr);
+  };
+  const computeHFromAB = (pA: bigint[], pB: bigint[], bits: number, compact: boolean): bigint[] => {
+    const fft = getDomainFft(bits);
+    const m = fft.m;
+    const pAB = new Array<bigint>(m);
+    for (let i = 0; i < m; i++) pAB[i] = Fr.mul(pA[i], pB[i]);
+    if (compact) {
+      // A(x)·B(x) − C(x) = H(x)·Z_H(x) evaluated on coset g·H without bit-reversals
+      const Acos = toCosetInplace(pA, fft);
+      const Bcos = toCosetInplace(pB, fft);
+      const Ccos = toCosetInplace(pAB, fft);
+      for (let i = 0; i < m; i++) Acos[i] = Fr.sub(Fr.mul(Acos[i], Bcos[i]), Ccos[i]);
+      return Acos;
+    }
+    if (m < 2) throw new Error('wrong polynominal length');
+    ensureLegacyFft(fft, bits);
+    // Write A(x)B(x) = Q(x) + x^m·R(x) with deg(Q), deg(R) < m.
+    // On H (x^m = 1): Q + R = pA * pB. On g·H (g^m = -1): Q - R = Acos * Bcos.
+    // Thus H = (A*B - C).slice(m) = R = ((Q + R) - (Q - R)) / 2 in 6 size-m FFTs.
+    const Acos = toCosetInplace(pA, fft);
+    const Bcos = toCosetInplace(pB, fft);
+    for (let i = 0; i < m; i++) Acos[i] = Fr.mul(Acos[i], Bcos[i]);
+    fft.difInv(pAB);
+    fft.difInv(Acos);
+    const inv2M = fft.inv2M!;
+    const invShiftHalfBrp = fft.invShiftHalfBrp!;
+    const bitrev = fft.bitrev!;
+    const out = new Array<bigint>(m);
+    for (let j = 0; j < m; j++) {
+      out[bitrev[j]] = Fr.sub(Fr.mul(pAB[j], inv2M), Fr.mul(Acos[j], invShiftHalfBrp[j]));
+    }
+    return poly.reduce(out);
   };
   function sumABC(
     size: number,
@@ -640,31 +814,212 @@ export function buildSnark(curve: BLSCurvePair, opts: GrothOpts = {}): SnarkCons
     const m = proof.domainSize;
     const bits = log2(m);
     checkDomainBits(bits);
-    // new snarkjs omit polsC and re-construct them via coset stuff & shifts.
     if (proof.ccoefs) {
-      const pols = [];
-      for (let i = 0; i < 3; i++) pols.push(new Array(m).fill(Fr.ZERO));
-      for (const { matrix, constraint, signal, value } of proof.ccoefs) {
-        pols[matrix][constraint] = Fr.add(pols[matrix][constraint], Fr.mul(value, witness[signal]));
+      const pA = new Array<bigint>(m).fill(_0n);
+      const pB = new Array<bigint>(m).fill(_0n);
+      const ccoefs = proof.ccoefs;
+      for (let i = 0; i < ccoefs.length; i++) {
+        const { matrix, constraint, signal, value } = ccoefs[i];
+        if (matrix === 2) continue;
+        const w = witness[signal];
+        if (!hardenSideChannel && w === _0n) continue;
+        if (matrix === 0) pA[constraint] += value * w;
+        else pB[constraint] += value * w;
       }
-      const [pA, pB] = pols; // ignore polC
-      const pC = polyFr.dot(pA, pB);
-      // FFT to the shifted (coset) domain
-      // A(x)·B(x) − C(x) = H(x)·Z_H(x) -> H(g·ω^i) = (Acos[i]·Bcos[i] − Ccos[i]) / Z_H(g·ω^i)
-      const shift =
-        bits === roots.info.powerOfTwo ? Fr.mul(roots.info.G, roots.info.G) : roots.omega(bits + 1);
-      const Acos = poly.fft(polyFr.shift(poly.ifft(pA), shift), bits);
-      const Bcos = poly.fft(polyFr.shift(poly.ifft(pB), shift), bits);
-      const Ccos = poly.fft(polyFr.shift(poly.ifft(pC), shift), bits);
-      return polyFr.sub(polyFr.dot(Acos, Bcos), Ccos);
+      reduceFrArray(pA);
+      reduceFrArray(pB);
+      return computeHFromAB(pA, pB, bits, true);
     } else if (proof.polsA && proof.polsB && proof.polsC) {
-      const { pA, pB, pC } = sumABC(m, witness, proof.polsA, proof.polsB, proof.polsC);
-      // FFT only needed to optimize multiplication O(n²) to O(n log n)
-      // pA * pB - pC
-      return poly.sub(poly.mul(poly.ifft(pA), poly.ifft(pB)), poly.ifft(pC)).slice(m);
+      const buildEval = (constraints: Constraint[]) => {
+        const res = new Array<bigint>(m).fill(_0n);
+        for (let s = 0; s < witness.length; s++) {
+          const w = witness[s];
+          if (!hardenSideChannel && w === _0n) continue;
+          const row = constraints[s];
+          for (const c in row) res[+c] += row[c] * w;
+        }
+        return reduceFrArray(res);
+      };
+      const pA = buildEval(proof.polsA);
+      const pB = buildEval(proof.polsB);
+      return computeHFromAB(pA, pB, bits, false);
     }
     throw new Error('wrong proving key: no polynomials');
   }
+
+  type PackedMatrix = {
+    constraints: Uint32Array;
+    signals: Uint32Array;
+    values: bigint[];
+  };
+  type NonZeroPoints<P> = {
+    indices: Uint32Array;
+    points: P[];
+  };
+  type InternalPreparedProvingKey = {
+    nVars: number;
+    nPublic: number;
+    domainBits: number;
+    domainSize: number;
+    compact: boolean;
+    matA: PackedMatrix;
+    matB: PackedMatrix;
+    A: G1Point[];
+    B1: G1Point[];
+    B2: G2Point[];
+    C_priv: G1Point[];
+    hExps: G1Point[];
+    Anz: NonZeroPoints<G1Point>;
+    B1nz: NonZeroPoints<G1Point>;
+    B2nz: NonZeroPoints<G2Point>;
+    Cnz: NonZeroPoints<G1Point>;
+    vk_alfa_1: G1Point;
+    vk_beta_1: G1Point;
+    vk_delta_1: G1Point;
+    vk_beta_2: G2Point;
+    vk_delta_2: G2Point;
+  };
+  type PrecomputeTable = ReturnType<typeof curve.utils.calcPairingPrecomputes>;
+  type InternalPreparedVerificationKey = {
+    nPublic: number;
+    ic0: G1Point;
+    icTail: G1Point[];
+    icMsm?: (scalars: bigint[]) => G1Point;
+    alphaBeta: Fp12;
+    negGammaPrecomp: PrecomputeTable;
+    negDeltaPrecomp: PrecomputeTable;
+  };
+  const preparedProvingKeys = new WeakMap<PreparedProvingKey, InternalPreparedProvingKey>();
+  const preparedVerificationKeys = new WeakMap<
+    PreparedVerificationKey,
+    InternalPreparedVerificationKey
+  >();
+
+  const packNonZeroG1 = (points: G1Point[], indexOffset = 0): NonZeroPoints<G1Point> => {
+    const idxs: number[] = [];
+    const pts: G1Point[] = [];
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i];
+      if (!Fp.is0(p.Z)) {
+        idxs.push(i + indexOffset);
+        pts.push(p);
+      }
+    }
+    return { indices: Uint32Array.from(idxs), points: pts };
+  };
+  const packNonZeroG2 = (points: G2Point[]): NonZeroPoints<G2Point> => {
+    const idxs: number[] = [];
+    const pts: G2Point[] = [];
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i];
+      if (!Fp2.is0(p.Z)) {
+        idxs.push(i);
+        pts.push(p);
+      }
+    }
+    return { indices: Uint32Array.from(idxs), points: pts };
+  };
+  const evalPackedMatrix = (m: number, mat: PackedMatrix, witness: Witness): bigint[] => {
+    const res = new Array<bigint>(m).fill(_0n);
+    const { constraints, signals, values } = mat;
+    for (let i = 0; i < constraints.length; i++) {
+      const w = witness[signals[i]];
+      if (!hardenSideChannel && w === _0n) continue;
+      res[constraints[i]] += values[i] * w;
+    }
+    return reduceFrArray(res);
+  };
+  const selectNonZero = <P>(
+    nz: NonZeroPoints<P>,
+    witness: Witness,
+    extraPt?: P,
+    extraScalar?: bigint
+  ) => {
+    const pts: P[] = [];
+    const scs: bigint[] = [];
+    const { indices, points } = nz;
+    for (let i = 0; i < indices.length; i++) {
+      const w = witness[indices[i]];
+      if (w === _0n) continue;
+      pts.push(points[i]);
+      scs.push(w);
+    }
+    if (extraPt !== undefined && extraScalar !== undefined && extraScalar !== _0n) {
+      pts.push(extraPt);
+      scs.push(extraScalar);
+    }
+    return { pts, scs };
+  };
+  const decodeSparsePoints = <R, P>(
+    raw: (R | undefined)[],
+    decode: (x: R) => P,
+    witness: Witness,
+    offset: number,
+    isZero: (p: P) => boolean,
+    extraPt?: P,
+    extraScalar?: bigint
+  ) => {
+    const pts: P[] = [];
+    const scs: bigint[] = [];
+    for (let i = offset; i < raw.length; i++) {
+      const w = witness[i];
+      if (w === _0n) continue;
+      const item = raw[i];
+      if (!item) continue;
+      const p = decode(item);
+      if (isZero(p)) continue;
+      pts.push(p);
+      scs.push(w);
+    }
+    if (extraPt !== undefined && extraScalar !== undefined && extraScalar !== _0n) {
+      pts.push(extraPt);
+      scs.push(extraScalar);
+    }
+    return { pts, scs };
+  };
+  const computeCpubRaw = (rawIC: VerificationKey['IC'], publicSignals: Witness): G1Point => {
+    let acc = G1c.decode(rawIC[0]);
+    const pts: G1Point[] = [];
+    const scs: bigint[] = [];
+    for (let i = 0; i < publicSignals.length; i++) {
+      const s = publicSignals[i];
+      if (s === _0n) continue;
+      const pt = G1c.decode(rawIC[i + 1]);
+      if (Fp.is0(pt.Z)) continue;
+      if (s === _1n) {
+        acc = acc.add(pt);
+        continue;
+      }
+      pts.push(pt);
+      scs.push(s);
+    }
+    if (pts.length === 0) return acc;
+    return acc.add(msmFast(G1, pts, scs));
+  };
+  const computeCpubPrepared = (
+    prepared: InternalPreparedVerificationKey,
+    publicSignals: Witness
+  ): G1Point => {
+    if (prepared.icTail.length === 0) return prepared.ic0;
+    if (prepared.icMsm) return prepared.ic0.add(prepared.icMsm(publicSignals));
+    let acc = prepared.ic0;
+    const pts: G1Point[] = [];
+    const scs: bigint[] = [];
+    for (let i = 0; i < publicSignals.length; i++) {
+      const s = publicSignals[i];
+      if (s === _0n) continue;
+      const pt = prepared.icTail[i];
+      if (Fp.is0(pt.Z)) continue;
+      if (s === _1n) {
+        acc = acc.add(pt);
+        continue;
+      }
+      pts.push(pt);
+      scs.push(s);
+    }
+    if (pts.length === 0) return acc;
+    return acc.add(msmFast(G1, pts, scs));
+  };
   const utils = Object.freeze({ G1, G2, G1c, G2c } satisfies PointsWithCoders);
   // TODO: add other proofs, which re-use many polynomial operations
   // * We don't export alfabeta_12! It is only used for optimization, and is specific to
@@ -809,46 +1164,307 @@ export function buildSnark(curve: BLSCurvePair, opts: GrothOpts = {}): SnarkCons
           toxic: opts.unsafePreserveToxic ? toxic : undefined,
         };
       },
-      async createProof(
-        pkey: ProvingKey,
-        witness: Witness,
-        rnd: RandFn = randomBytes
-      ): Promise<ProofWithSignals> {
-        validateProvingInput(pkey, witness);
-        witness = witness.map((i) => Fr.create(i));
-        // Blinding salt for zero-knowledge
-        const r = Frandom(rnd);
-        const s = Frandom(rnd);
+      prepareProvingKey(pkey: ProvingKey): PreparedProvingKey {
+        const { compact, domainBits } = validateProvingKey(pkey);
+        const cOffset = pkey.nPublic + 1;
+        const aC: number[] = [];
+        const aS: number[] = [];
+        const aV: bigint[] = [];
+        const bC: number[] = [];
+        const bS: number[] = [];
+        const bV: bigint[] = [];
+        if (compact) {
+          for (const { matrix, constraint, signal, value } of pkey.ccoefs!) {
+            if (matrix === 0) {
+              aC.push(constraint);
+              aS.push(signal);
+              aV.push(value);
+            } else if (matrix === 1) {
+              bC.push(constraint);
+              bS.push(signal);
+              bV.push(value);
+            }
+          }
+        } else {
+          const packLegacy = (pols: Constraint[], cs: number[], ss: number[], vs: bigint[]) => {
+            for (let s = 0; s < pols.length; s++) {
+              const row = pols[s];
+              for (const c in row) {
+                cs.push(+c);
+                ss.push(s);
+                vs.push(row[c]);
+              }
+            }
+          };
+          packLegacy(pkey.polsA!, aC, aS, aV);
+          packLegacy(pkey.polsB!, bC, bS, bV);
+        }
         const A = pkey.A.map(G1c.decode);
         const B1 = pkey.B1.map(G1c.decode);
         const B2 = pkey.B2.map(G2c.decode);
-        const C = pkey.C.map(G1c.decode);
+        const C_priv = pkey.C.slice(cOffset).map(G1c.decode);
         const hExps = pkey.hExps.map(G1c.decode);
-        const vk_alfa_1 = G1c.decode(pkey.vk_alfa_1);
-        const vk_beta_1 = G1c.decode(pkey.vk_beta_1);
-        const vk_beta_2 = G2c.decode(pkey.vk_beta_2);
-        const vk_delta_1 = G1c.decode(pkey.vk_delta_1);
-        const vk_delta_2 = G2c.decode(pkey.vk_delta_2);
-        // Actual algorithm
-        // pi_a = WITNESS_A + delta1*r
-        const pi_a_msm = await G1msm(A, witness);
-        const pi_a = pi_a_msm.add(vk_alfa_1).add(vk_delta_1.multiplyUnsafe(r));
-        // pi_b = WITNESS_B + delta2*s
-        const pi_b_msm = await G2msm(B2, witness);
-        const pi_b = pi_b_msm.add(vk_beta_2).add(vk_delta_2.multiplyUnsafe(s));
-        const pib1n_msm = await G1msm(B1, witness);
-        const pib1n = pib1n_msm.add(vk_beta_1).add(vk_delta_1.multiplyUnsafe(s));
-        const cOffset = pkey.nPublic + 1;
-        const h = calculateH(pkey, witness).map((i) => Fr.create(i));
-        //WITNESS3 + pi_a * s + WITNESS4 * r
-        const pi_c_msm = await G1msm(
-          C.slice(cOffset).concat(hExps.slice(0, h.length)),
-          witness.slice(cOffset).concat(h)
-        );
-        const pi_c = pi_c_msm
-          .add(pi_a.multiplyUnsafe(s))
-          .add(pib1n.multiplyUnsafe(r))
-          .add(vk_delta_1.multiplyUnsafe(Fr.create(Fr.neg(Fr.mul(r, s)))));
+        const internal: InternalPreparedProvingKey = {
+          nVars: pkey.nVars,
+          nPublic: pkey.nPublic,
+          domainBits,
+          domainSize: pkey.domainSize,
+          compact,
+          matA: { constraints: Uint32Array.from(aC), signals: Uint32Array.from(aS), values: aV },
+          matB: { constraints: Uint32Array.from(bC), signals: Uint32Array.from(bS), values: bV },
+          A,
+          B1,
+          B2,
+          C_priv,
+          hExps,
+          Anz: packNonZeroG1(A),
+          B1nz: packNonZeroG1(B1),
+          B2nz: packNonZeroG2(B2),
+          Cnz: packNonZeroG1(C_priv, cOffset),
+          vk_alfa_1: G1c.decode(pkey.vk_alfa_1),
+          vk_beta_1: G1c.decode(pkey.vk_beta_1),
+          vk_delta_1: G1c.decode(pkey.vk_delta_1),
+          vk_beta_2: G2c.decode(pkey.vk_beta_2),
+          vk_delta_2: G2c.decode(pkey.vk_delta_2),
+        };
+        const handle: PreparedProvingKey = Object.freeze({
+          protocol: 'groth',
+          nVars: pkey.nVars,
+          nPublic: pkey.nPublic,
+          domainBits,
+          domainSize: pkey.domainSize,
+        });
+        preparedProvingKeys.set(handle, internal);
+        allPreparedProvingKeys.add(handle);
+        return handle;
+      },
+      prepareVerificationKey(vkey: VerificationKey): PreparedVerificationKey {
+        if (vkey === null || typeof vkey !== 'object' || Array.isArray(vkey))
+          throw new TypeError('"vkey" expected object, got type=' + typeof vkey);
+        if (
+          !Number.isSafeInteger(vkey.nPublic) ||
+          vkey.nPublic < 0 ||
+          !Array.isArray(vkey.IC) ||
+          vkey.IC.length !== vkey.nPublic + 1
+        )
+          throw new Error('invalid verification key');
+        const icPoints = vkey.IC.map(G1c.decode);
+        for (const p of icPoints) p.assertValidity();
+        const vk_alfa_1 = G1c.decode(vkey.vk_alfa_1);
+        const vk_beta_2 = G2c.decode(vkey.vk_beta_2);
+        const vk_gamma_2 = G2c.decode(vkey.vk_gamma_2);
+        const vk_delta_2 = G2c.decode(vkey.vk_delta_2);
+        if (
+          Fp.is0(vk_alfa_1.Z) ||
+          Fp2.is0(vk_beta_2.Z) ||
+          Fp2.is0(vk_gamma_2.Z) ||
+          Fp2.is0(vk_delta_2.Z)
+        )
+          throw new Error('pairing is not available for ZERO point');
+        vk_alfa_1.assertValidity();
+        vk_beta_2.assertValidity();
+        vk_gamma_2.assertValidity();
+        vk_delta_2.assertValidity();
+        const ic0 = icPoints[0];
+        const icTail = icPoints.slice(1);
+        const icMsm =
+          icTail.length > 0 && icTail.length <= 256
+            ? interleavedMSMUnsafe(G1, icTail, 4)
+            : undefined;
+        const alphaBeta = curve.pairing(vk_alfa_1, vk_beta_2, true);
+        const negGammaPrecomp = curve.utils.calcPairingPrecomputes(vk_gamma_2.negate());
+        const negDeltaPrecomp = curve.utils.calcPairingPrecomputes(vk_delta_2.negate());
+        const internal: InternalPreparedVerificationKey = {
+          nPublic: vkey.nPublic,
+          ic0,
+          icTail,
+          icMsm,
+          alphaBeta,
+          negGammaPrecomp,
+          negDeltaPrecomp,
+        };
+        const handle: PreparedVerificationKey = Object.freeze({
+          protocol: 'groth',
+          nPublic: vkey.nPublic,
+        });
+        preparedVerificationKeys.set(handle, internal);
+        allPreparedVerificationKeys.add(handle);
+        return handle;
+      },
+      async createProof(
+        pkey: ProvingKey | PreparedProvingKey,
+        witness: Witness,
+        rnd: RandFn = randomBytes
+      ): Promise<ProofWithSignals> {
+        const prepared =
+          pkey !== null && typeof pkey === 'object'
+            ? preparedProvingKeys.get(pkey as PreparedProvingKey)
+            : undefined;
+        if (
+          !prepared &&
+          pkey !== null &&
+          typeof pkey === 'object' &&
+          allPreparedProvingKeys.has(pkey)
+        )
+          throw new Error('prepared proving key belongs to a different snark instance');
+
+        let nPublic: number;
+        let cOffset: number;
+        let vk_alfa_1: G1Point;
+        let vk_beta_1: G1Point;
+        let vk_beta_2: G2Point;
+        let vk_delta_1: G1Point;
+        let vk_delta_2: G2Point;
+
+        if (prepared) {
+          checkArrayLength(witness, prepared.nVars, 'witness');
+          nPublic = prepared.nPublic;
+          cOffset = nPublic + 1;
+          ({ vk_alfa_1, vk_beta_1, vk_beta_2, vk_delta_1, vk_delta_2 } = prepared);
+        } else {
+          const rawPkey = pkey as ProvingKey;
+          validateProvingInput(rawPkey, witness);
+          nPublic = rawPkey.nPublic;
+          cOffset = nPublic + 1;
+          vk_alfa_1 = G1c.decode(rawPkey.vk_alfa_1);
+          vk_beta_1 = G1c.decode(rawPkey.vk_beta_1);
+          vk_beta_2 = G2c.decode(rawPkey.vk_beta_2);
+          vk_delta_1 = G1c.decode(rawPkey.vk_delta_1);
+          vk_delta_2 = G2c.decode(rawPkey.vk_delta_2);
+        }
+
+        const normWitness = new Array<bigint>(witness.length);
+        for (let i = 0; i < witness.length; i++) {
+          const w = witness[i];
+          normWitness[i] = typeof w === 'bigint' && w >= _0n && w < FrOrder ? w : Fr.create(w);
+        }
+        witness = normWitness;
+
+        // Blinding salt for zero-knowledge
+        const r = Frandom(rnd);
+        const s = Frandom(rnd);
+        const foldG1Delta = !hasCustomG1msm && !hardenSideChannel;
+        const foldG2Delta = !hasCustomG2msm && !hardenSideChannel;
+
+        let pi_a_promise: G1Point | Promise<G1Point>;
+        let pi_b_promise: G2Point | Promise<G2Point>;
+        let pib1n_promise: G1Point | Promise<G1Point>;
+        let pi_c_promise: G1Point | Promise<G1Point>;
+
+        if (prepared) {
+          if (hardenSideChannel) {
+            pi_a_promise = G1msm(prepared.A, witness);
+            pi_b_promise = G2msm(prepared.B2, witness);
+            pib1n_promise = G1msm(prepared.B1, witness);
+            const pA = evalPackedMatrix(prepared.domainSize, prepared.matA, witness);
+            const pB = evalPackedMatrix(prepared.domainSize, prepared.matB, witness);
+            const h = computeHFromAB(pA, pB, prepared.domainBits, prepared.compact);
+            pi_c_promise = G1msm(
+              prepared.C_priv.concat(prepared.hExps.slice(0, h.length)),
+              witness.slice(cOffset).concat(h)
+            );
+          } else {
+            const aIn = selectNonZero(
+              prepared.Anz,
+              witness,
+              foldG1Delta ? vk_delta_1 : undefined,
+              r
+            );
+            const b2In = selectNonZero(
+              prepared.B2nz,
+              witness,
+              foldG2Delta ? vk_delta_2 : undefined,
+              s
+            );
+            const b1In = selectNonZero(prepared.B1nz, witness);
+            pi_a_promise = G1msm(aIn.pts, aIn.scs);
+            pi_b_promise = G2msm(b2In.pts, b2In.scs);
+            pib1n_promise = G1msm(b1In.pts, b1In.scs);
+            const pA = evalPackedMatrix(prepared.domainSize, prepared.matA, witness);
+            const pB = evalPackedMatrix(prepared.domainSize, prepared.matB, witness);
+            const h = computeHFromAB(pA, pB, prepared.domainBits, prepared.compact);
+            const cIn = selectNonZero(prepared.Cnz, witness);
+            for (let i = 0; i < h.length; i++) {
+              const hi = h[i];
+              if (hi === _0n) continue;
+              const hp = prepared.hExps[i];
+              if (Fp.is0(hp.Z)) continue;
+              cIn.pts.push(hp);
+              cIn.scs.push(hi);
+            }
+            pi_c_promise = G1msm(cIn.pts, cIn.scs);
+          }
+        } else {
+          const rawPkey = pkey as ProvingKey;
+          if (hardenSideChannel) {
+            const A = rawPkey.A.map(G1c.decode);
+            const B1 = rawPkey.B1.map(G1c.decode);
+            const B2 = rawPkey.B2.map(G2c.decode);
+            const C_priv = rawPkey.C.slice(cOffset).map(G1c.decode);
+            pi_a_promise = G1msm(A, witness);
+            pi_b_promise = G2msm(B2, witness);
+            pib1n_promise = G1msm(B1, witness);
+            const h = calculateH(rawPkey, witness);
+            const hExps = rawPkey.hExps.slice(0, h.length).map(G1c.decode);
+            pi_c_promise = G1msm(C_priv.concat(hExps), witness.slice(cOffset).concat(h));
+          } else {
+            const isG1Zero = (p: G1Point) => Fp.is0(p.Z);
+            const isG2Zero = (p: G2Point) => Fp2.is0(p.Z);
+            const aIn = decodeSparsePoints(
+              rawPkey.A,
+              G1c.decode,
+              witness,
+              0,
+              isG1Zero,
+              foldG1Delta ? vk_delta_1 : undefined,
+              r
+            );
+            const b2In = decodeSparsePoints(
+              rawPkey.B2,
+              G2c.decode,
+              witness,
+              0,
+              isG2Zero,
+              foldG2Delta ? vk_delta_2 : undefined,
+              s
+            );
+            const b1In = decodeSparsePoints(rawPkey.B1, G1c.decode, witness, 0, isG1Zero);
+            pi_a_promise = G1msm(aIn.pts, aIn.scs);
+            pi_b_promise = G2msm(b2In.pts, b2In.scs);
+            pib1n_promise = G1msm(b1In.pts, b1In.scs);
+            const h = calculateH(rawPkey, witness);
+            const cIn = decodeSparsePoints(rawPkey.C, G1c.decode, witness, cOffset, isG1Zero);
+            for (let i = 0; i < h.length; i++) {
+              const hi = h[i];
+              if (hi === _0n) continue;
+              const rawH = rawPkey.hExps[i];
+              if (!rawH) continue;
+              const hp = G1c.decode(rawH);
+              if (Fp.is0(hp.Z)) continue;
+              cIn.pts.push(hp);
+              cIn.scs.push(hi);
+            }
+            pi_c_promise = G1msm(cIn.pts, cIn.scs);
+          }
+        }
+
+        const [pi_a_msm, pi_b_msm, pib1n_msm, pi_c_msm] = await Promise.all([
+          pi_a_promise,
+          pi_b_promise,
+          pib1n_promise,
+          pi_c_promise,
+        ]);
+        // pi_a = WITNESS_A + alfa1 + delta1*r
+        const pi_a = foldG1Delta
+          ? pi_a_msm.add(vk_alfa_1)
+          : pi_a_msm.add(vk_alfa_1).add(vk_delta_1.multiplyUnsafe(r));
+        // pi_b = WITNESS_B + beta2 + delta2*s
+        const pi_b = foldG2Delta
+          ? pi_b_msm.add(vk_beta_2)
+          : pi_b_msm.add(vk_beta_2).add(vk_delta_2.multiplyUnsafe(s));
+        // r * (WITNESS_B1 + beta1 + delta1*s) - r*s*delta1 == r * (WITNESS_B1 + beta1)
+        const b1Sum = pib1n_msm.add(vk_beta_1);
+        const pi_c = pi_c_msm.add(mulAddUnsafe(G1, [pi_a, b1Sum], [s, r]));
         return {
           proof: {
             protocol: 'groth',
@@ -856,10 +1472,13 @@ export function buildSnark(curve: BLSCurvePair, opts: GrothOpts = {}): SnarkCons
             pi_b: G2c.encode(pi_b),
             pi_c: G1c.encode(pi_c),
           },
-          publicSignals: witness.slice(1, pkey.nPublic + 1),
+          publicSignals: witness.slice(1, cOffset),
         };
       },
-      verifyProof(vkey: VerificationKey, proofWithSignals: ProofWithSignals): boolean {
+      verifyProof(
+        vkey: VerificationKey | PreparedVerificationKey,
+        proofWithSignals: ProofWithSignals
+      ): boolean {
         try {
           if (
             proofWithSignals === null ||
@@ -871,20 +1490,33 @@ export function buildSnark(curve: BLSCurvePair, opts: GrothOpts = {}): SnarkCons
           const { proof, publicSignals, commitments } = proofWithSignals;
           if (proof === null || typeof proof !== 'object' || proof.protocol !== 'groth')
             return false;
+          const prepared = preparedVerificationKeys.get(vkey as PreparedVerificationKey);
+          if (!prepared && allPreparedVerificationKeys.has(vkey)) return false;
+
+          const nPublic = prepared ? prepared.nPublic : (vkey as VerificationKey).nPublic;
           if (
-            !Number.isSafeInteger(vkey.nPublic) ||
-            vkey.nPublic < 0 ||
-            !Array.isArray(vkey.IC) ||
-            vkey.IC.length !== vkey.nPublic + 1 ||
+            !Number.isSafeInteger(nPublic) ||
+            nPublic < 0 ||
             !Array.isArray(publicSignals) ||
-            publicSignals.length !== vkey.nPublic ||
+            publicSignals.length !== nPublic ||
             !publicSignals.every(isCanonicalFr)
           )
             return false;
+          if (!prepared) {
+            const rawVkey = vkey as VerificationKey;
+            if (!Array.isArray(rawVkey.IC) || rawVkey.IC.length !== nPublic + 1) return false;
+          }
+
           const piA = decodeCanonicalG1(proof.pi_a);
           const piB = decodeCanonicalG2(proof.pi_b);
           const piC = decodeCanonicalG1(proof.pi_c);
-          let cpub = pippenger(G1, vkey.IC.map(G1c.decode), [_1n, ...publicSignals]);
+          if (Fp.is0(piA.Z) || Fp2.is0(piB.Z) || Fp.is0(piC.Z)) return false;
+          piA.assertValidity();
+          piC.assertValidity();
+
+          let cpub = prepared
+            ? computeCpubPrepared(prepared, publicSignals)
+            : computeCpubRaw((vkey as VerificationKey).IC, publicSignals);
           if (commitments !== undefined) {
             if (!Array.isArray(commitments)) return false;
             for (const commitment of commitments) {
@@ -893,6 +1525,26 @@ export function buildSnark(curve: BLSCurvePair, opts: GrothOpts = {}): SnarkCons
               cpub = cpub.add(point);
             }
           }
+          if (Fp.is0(cpub.Z)) return false;
+
+          if (prepared) {
+            piB.assertValidity();
+            cpub.assertValidity();
+            const piAa = piA.toAffine();
+            const cpubA = cpub.toAffine();
+            const piCa = piC.toAffine();
+            const piBPrecomp = curve.utils.calcPairingPrecomputes(piB);
+            const res = Fp12.finalExponentiate(
+              curve.millerLoopBatch([
+                [piBPrecomp, piAa.x, piAa.y],
+                [prepared.negGammaPrecomp, cpubA.x, cpubA.y],
+                [prepared.negDeltaPrecomp, piCa.x, piCa.y],
+              ])
+            );
+            return Fp12.eql(res, prepared.alphaBeta);
+          }
+
+          const rawVkey = vkey as VerificationKey;
           // old e(pi_a, pi_b) = alfa_beta * e(cpub, gamma_2) * e(pi_c, delta_2)
           // new: e(-pi_a, pi_b) * e(cpub, gamma_2) * e(pi_c, delta_2) * e(alfa_1, beta_2) = 1
           // Major difference: old version uses pre-computed alfa_beta,
@@ -901,9 +1553,9 @@ export function buildSnark(curve: BLSCurvePair, opts: GrothOpts = {}): SnarkCons
           // pairingBatch validates every proof point's curve and subgroup membership.
           const newRes = curve.pairingBatch([
             { g1: piA.negate(), g2: piB },
-            { g1: cpub, g2: G2c.decode(vkey.vk_gamma_2) },
-            { g1: piC, g2: G2c.decode(vkey.vk_delta_2) },
-            { g1: G1c.decode(vkey.vk_alfa_1), g2: G2c.decode(vkey.vk_beta_2) },
+            { g1: cpub, g2: G2c.decode(rawVkey.vk_gamma_2) },
+            { g1: piC, g2: G2c.decode(rawVkey.vk_delta_2) },
+            { g1: G1c.decode(rawVkey.vk_alfa_1), g2: G2c.decode(rawVkey.vk_beta_2) },
           ]);
           return Fp12.eql(newRes, Fp12.ONE);
         } catch {
