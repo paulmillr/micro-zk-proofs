@@ -1,8 +1,9 @@
 {
   "name": "@paulmillr/micro-zk-proofs",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "exports": {
     ".": "./src/index.ts",
+    "./artifact-limits.js": "./src/artifact-limits.ts",
     "./mimcsponge.js": "./src/mimcsponge.ts",
     "./msm-worker.js": "./src/msm-worker.ts",
     "./msm.js": "./src/msm.ts",
